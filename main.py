@@ -16,7 +16,7 @@ SALE_COST, START_UNITS = 20, 100
 DEFAULT_IMAGE_LIMIT = int(E("DEFAULT_IMAGE_LIMIT", "5"))   # product photos allowed for each NEW account; the Super Administrator can change it per account
 SYS = {"max_tx": 20000, "copies": 1, "footer": "Thanks for purchasing from us today. Please come back.", "lang": "en", "currency": "NGN"}
 CURRENCIES = ("NGN", "PESO", "USD", "EUR", "GBP", "KES", "GHS")
-KEYS = {"users": {}, "company": {}, "system": {}, "products": {}, "sales": [], "purchases": [], "misc": [], "deleted": [], "counters": {}, "documents": [], "doc_counters": {}}
+KEYS = {"users": {}, "company": {}, "system": {}, "products": {}, "sales": [], "purchases": [], "misc": [], "deleted": [], "counters": {}, "documents": [], "doc_counters": {}, "blocks": []}
 
 app = FastAPI(title="StarCoder Online")
 lock = asyncio.Lock()   # serialises every write -> data integrity (run with ONE worker)
@@ -29,6 +29,7 @@ def _snap():
     d = {k: {a: dict(b) for a, b in DB[k].items()} for k in ("company", "system", "products", "counters", "doc_counters")}
     d["users"] = {a: {**b, "perms": dict(b.get("perms", {}))} for a, b in DB["users"].items()}
     for k in LISTS: d[k] = DB[k][:]
+    d["blocks"] = DB["blocks"][:]   # ticket-number blocks reserved by offline devices
     return d
 
 
@@ -148,12 +149,16 @@ def img_slot(t, pending=0):
 
 
 def info(u, tz=0):
-    t = u["tenant"]; root = DB["users"].get(t)
-    return {"user": {k: u[k] for k in ("id", "name", "role", "perms")},
+    t = u["tenant"]; root = DB["users"].get(t); tot = rev = 0
+    for s in DB["sales"]:
+        if s["tenant"] == t:
+            tot += 1
+            if s.get("flags") and not s.get("reviewed"): rev += 1
+    return {"user": {**{k: u[k] for k in ("id", "name", "role", "perms")}, "tenant": u["tenant"]},
             "company": DB["company"].get(t, {}), "system": DB["system"].get(t, SYS),
             "wallet": root["wallet"] if root else 0,
             "sales_count": sales_today(u, tz) if t else 0,            # today's sales for this user's view
-            "sales_total": sum(1 for s in DB["sales"] if s["tenant"] == t),
+            "sales_total": tot, "review_count": rev if u["role"] == "admin" else 0,   # offline sales an Administrator still has to look at
             "image_limit": root.get("image_limit") if root else None, "images_used": img_used(t) if root else 0}   # all stored transactions (clean-up alert)
 
 
@@ -373,8 +378,12 @@ async def sell(b: dict, u=Depends(me), x_tz: str = Header("0")):
     if u["role"] == "super": raise HTTPException(403, "Not permitted")
     pay = b.get("payment", "cash")
     if pay not in ("cash", "card", "transfer"): raise HTTPException(400, "Bad payment type")
+    cid = str(b.get("cid") or "")[:64]
     async with Tx():
         root = DB["users"][t]
+        if cid:
+            dup = next((s for s in reversed(DB["sales"]) if s["tenant"] == t and s.get("cid") == cid), None)
+            if dup: return {"sale": dup, "wallet": root["wallet"], "duplicate": True}
         if root["wallet"] < SALE_COST: raise HTTPException(402, "Insufficient wallet units. Please top up to continue selling.")
         vat = num(DB["company"].get(t, {}).get("vat"))
         items, left, sub = [], {}, 0
@@ -397,10 +406,120 @@ async def sell(b: dict, u=Depends(me), x_tz: str = Header("0")):
         if day > cnt["day"]: cnt["day"], cnt["n"] = day, 0
         cnt["n"] += 1
         sale = {"id": uuid.uuid4().hex[:8].upper(), "tenant": t, "seller": u["id"], "seller_name": u["name"], "ts": now(), "seq": cnt["n"], "day": cnt["day"],
-                "payment": pay, "items": items, "subtotal": sub, "vat": vat, "tax": tax, "total": round(sub + tax, 2)}
+                "payment": pay, "items": items, "subtotal": sub, "vat": vat, "tax": tax, "total": round(sub + tax, 2), **({"cid": cid} if cid else {})}
         DB["sales"].append(sale); root["wallet"] -= SALE_COST
         await save()
     return {"sale": sale, "wallet": root["wallet"]}
+
+
+# ---------- offline mode: ticket-number blocks, sync of sales made without a connection, review of what needs attention ----------
+FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+@app.post("/api/tickets/reserve")
+async def reserve_tickets(b: dict, u=Depends(me), x_tz: str = Header("0")):
+    """A device reserves a block of ticket numbers while online, then numbers its offline sales from it. Unused numbers simply become gaps."""
+    if u["role"] == "super": raise HTTPException(403, "Not permitted")
+    n, dev, t = max(1, min(100, int(num(b.get("n"), 30)))), str(b.get("device") or "")[:40], u["tenant"]
+    if not dev: raise HTTPException(400, "Device id is missing")
+    if DB["system"].get(t, SYS).get("offline") is not True: raise HTTPException(403, "Offline mode is not switched on")
+    async with Tx():
+        day = local_day(now(), tzm(x_tz)); cnt = DB["counters"].setdefault(t, {"day": day, "n": 0})
+        if day > cnt["day"]: cnt["day"], cnt["n"] = day, 0
+        start = cnt["n"] + 1; cnt["n"] += n
+        cut = (datetime.utcnow() - timedelta(days=14)).strftime("%Y-%m-%d")
+        DB["blocks"] = [x for x in DB["blocks"] if x["day"] >= cut] + [{"tenant": t, "device": dev, "day": cnt["day"], "start": start, "end": start + n - 1}]
+        await save()
+    return {"day": cnt["day"], "start": start, "end": start + n - 1}
+
+
+def sync_one(u, t, dev, o, known, ids, taken, root):
+    """One offline sale. Everything is checked BEFORE anything changes. A paid sale is never thrown away for being inconvenient:
+    stock shortages, different prices, a changed VAT rate etc. are accepted and flagged for the Administrator. Only malformed data is rejected."""
+    if not isinstance(o, dict): raise HTTPException(400, "Sale is not valid")
+    cid = str(o.get("cid") or "")[:64]
+    if not cid: raise HTTPException(400, "Sale id is missing")
+    if cid in known: return "duplicate", next(s for s in DB["sales"] if s["tenant"] == t and s.get("cid") == cid)
+    seller = DB["users"].get(str(o.get("seller") or ""))
+    if not seller or seller["tenant"] != t: raise HTTPException(400, "Unknown seller")
+    if u["role"] == "user" and seller["id"] != u["id"]: raise HTTPException(403, "Not permitted")
+    pay, raw, vat = o.get("payment"), o.get("items"), num(o.get("vat"), -1)
+    if pay not in ("cash", "card", "transfer"): raise HTTPException(400, "Bad payment type")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 100 or not 0 <= vat <= 100: raise HTTPException(400, "Sale is not valid")
+    lines = []
+    for it in raw:
+        if not isinstance(it, dict) or not str(it.get("code") or ""): raise HTTPException(400, "Sale line is not valid")
+        q, pr, dc = num(it.get("qty")), num(it.get("price"), -1), num(it.get("disc"))
+        if q <= 0 or pr < 0 or not 0 <= dc <= 100: raise HTTPException(400, "Sale line is not valid")
+        lines.append((it, str(it["code"]), q, pr, dc))
+    flags, items, sub = [], [], 0.0
+    for it, code, q, pr, dc in lines:
+        p = DB["products"].get(f"{t}:{code}"); line = r2(q * pr * (1 - dc / 100)); sub += line
+        if p:
+            tier = it.get("tier") if it.get("tier") in ("w1", "w2") and p[it.get("tier")] > 0 else "price"
+            if abs(pr - p[tier]) > 0.005 or abs(dc - (p["discount"] if it.get("dflag") and p["discount"] > 0 else 0)) > 0.005: flags.append({"t": "price", "name": p["name"]})
+            p["qty"] = round(p["qty"] - q, 3)
+            if p["qty"] < 0: flags.append({"t": "short", "name": p["name"], "n": min(q, -p["qty"])})   # accepted: the customer already has the goods
+            items.append({"code": code, "name": p["name"], "qty": q, "price": pr, "disc": dc, "line": line, "cost": p["cost"]})
+        else:
+            nm = str(it.get("name") or code)[:120]; flags.append({"t": "gone", "name": nm})
+            items.append({"code": code, "name": nm, "qty": q, "price": pr, "disc": dc, "line": line, "cost": 0})
+    sub = r2(sub); tax = r2(sub * vat / 100); cv = num(DB["company"].get(t, {}).get("vat"))
+    if abs(vat - cv) > 1e-9: flags.append({"t": "vat", "n": vat, "now": cv})
+    dts, lo, hi = str(o.get("ts") or ""), (datetime.utcnow() - timedelta(days=45)).strftime(FMT), (datetime.utcnow() + timedelta(minutes=10)).strftime(FMT)
+    ts = dts if _ists(dts) and lo <= dts <= hi else now()   # a wrong device clock never rewrites history
+    if ts != dts: flags.append({"t": "time"})
+    day, seq = str(o.get("day") or ""), int(num(o.get("seq"), 0))
+    if not (day_ok(day) and seq > 0 and (day, seq) not in taken and any(x["tenant"] == t and x["device"] == dev and x["day"] == day and x["start"] <= seq <= x["end"] for x in DB["blocks"])):
+        cnt = DB["counters"].setdefault(t, {"day": local_day(now(), 0), "n": 0}); cnt["n"] += 1; day, seq = cnt["day"], cnt["n"]; flags.append({"t": "ticket"})
+    taken.add((day, seq))
+    sid = str(o.get("id") or "").upper()
+    if not re.fullmatch(r"[0-9A-F]{8}", sid) or sid in ids: sid = uuid.uuid4().hex[:8].upper()
+    ids.add(sid); known.add(cid)
+    sale = {"id": sid, "tenant": t, "seller": seller["id"], "seller_name": seller["name"], "ts": ts, "seq": seq, "day": day, "payment": pay, "items": items,
+            "subtotal": sub, "vat": vat, "tax": tax, "total": r2(sub + tax), "cid": cid, "offline": True, "device": dev, "synced": now()}
+    if flags: sale["flags"], sale["reviewed"] = flags, False
+    DB["sales"].append(sale); root["wallet"] -= SALE_COST   # the wallet may go negative: the sale stays, selling is blocked until a top-up
+    return "ok", sale
+
+
+@app.post("/api/sync")
+async def sync(b: dict, u=Depends(me)):
+    if u["role"] == "super": raise HTTPException(403, "Not permitted")
+    dev, rows, t = str(b.get("device") or "")[:40], b.get("sales"), u["tenant"]
+    if not dev or not isinstance(rows, list) or not rows: raise HTTPException(400, "Nothing to sync")
+    if len(rows) > 200: raise HTTPException(400, "Too many sales in one request (maximum 200)")
+    out, added = [], 0
+    async with Tx():   # one all-or-nothing batch; a repeated batch is harmless because every sale carries its own id
+        root = DB["users"][t]
+        known = {s["cid"] for s in DB["sales"] if s["tenant"] == t and s.get("cid")}
+        ids = {s["id"] for s in DB["sales"] if s["tenant"] == t}
+        taken = {(s["day"], s["seq"]) for s in DB["sales"] if s["tenant"] == t and "day" in s and "seq" in s}
+        for o in rows:
+            cid = str(o.get("cid") or "")[:64] if isinstance(o, dict) else ""
+            try: st, s = sync_one(u, t, dev, o, known, ids, taken, root)
+            except HTTPException as e: out.append({"cid": cid, "status": "rejected", "reason": e.detail}); continue
+            added += st == "ok"; out.append({"cid": cid, "status": st, "id": s["id"], "seq": s["seq"], "flags": [f["t"] for f in s.get("flags", [])]})
+        if added: await save()
+    return {"results": out, "wallet": root["wallet"], "added": added}
+
+
+@app.get("/api/review")
+def review_list(u=Depends(admin)):
+    return [{"id": s["id"], "seq": s.get("seq"), "day": s.get("day"), "ts": s["ts"], "seller": s["seller"], "seller_name": s["seller_name"], "total": s["total"], "flags": s["flags"]}
+            for s in DB["sales"] if s["tenant"] == u["tenant"] and s.get("flags") and not s.get("reviewed")]
+
+
+@app.post("/api/review/{sid}")
+async def review_done(sid: str, u=Depends(admin)):
+    async with Tx():
+        s = next((x for x in DB["sales"] if x["id"] == sid and x["tenant"] == u["tenant"] and x.get("flags")), None)
+        if not s: raise HTTPException(404, "Not found")
+        old = dict(s); s.update(reviewed=True, reviewed_by=u["id"], reviewed_at=now())
+        try: await save()
+        except Exception:
+            s.clear(); s.update(old); raise
+    return {"ok": True}
 
 
 @app.get("/api/sales")
@@ -483,7 +602,18 @@ async def settings(b: dict, u=Depends(admin), x_tz: str = Header("0")):
         DB["system"][t] = {"max_tx": int(num(s.get("max_tx"), 20000)), "copies": max(1, int(num(s.get("copies"), 1))),
                            "footer": str(s.get("footer", SYS["footer"])),
                            "lang": s.get("lang") if s.get("lang") in ("en", "es") else DB["system"].get(t, SYS)["lang"],
-                           "currency": s.get("currency") if s.get("currency") in CURRENCIES else DB["system"].get(t, SYS)["currency"]}
+                           "currency": s.get("currency") if s.get("currency") in CURRENCIES else DB["system"].get(t, SYS)["currency"],
+                           "offline": DB["system"].get(t, SYS).get("offline") is True}   # saving other settings never changes the offline switch
+        await save()
+    return info(u, tzm(x_tz))
+
+
+@app.put("/api/offline")
+async def offline_switch(b: dict, u=Depends(admin), x_tz: str = Header("0")):
+    """Only the Administrator can switch offline mode on or off for the company. Off is the default."""
+    t = u["tenant"]
+    async with Tx():
+        DB["system"][t] = dict(DB["system"].get(t, SYS), offline=b.get("on") is True)
         await save()
     return info(u, tzm(x_tz))
 
@@ -900,6 +1030,11 @@ async def topup(uid: str, b: dict, u=Depends(sup)):
 
 @app.get("/")
 def index(): return FileResponse("static/index.html")
+
+
+@app.get("/sw.js", include_in_schema=False)
+def service_worker():   # served from the root so it can keep the whole app available offline
+    return FileResponse("static/sw.js", media_type="application/javascript", headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
 
 
 @app.get("/favicon.ico", include_in_schema=False)
