@@ -603,7 +603,8 @@ async def settings(b: dict, u=Depends(admin), x_tz: str = Header("0")):
                            "footer": str(s.get("footer", SYS["footer"])),
                            "lang": s.get("lang") if s.get("lang") in ("en", "es") else DB["system"].get(t, SYS)["lang"],
                            "currency": s.get("currency") if s.get("currency") in CURRENCIES else DB["system"].get(t, SYS)["currency"],
-                           "offline": DB["system"].get(t, SYS).get("offline") is True}   # saving other settings never changes the offline switch
+                           "offline": DB["system"].get(t, SYS).get("offline") is True,
+                           "bg": bool(s["bg"]) if "bg" in s else DB["system"].get(t, SYS).get("bg", True) is not False}   # saving other settings never changes the offline switch
         await save()
     return info(u, tzm(x_tz))
 
