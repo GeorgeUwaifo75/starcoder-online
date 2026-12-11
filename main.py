@@ -1004,6 +1004,24 @@ async def acc_active(uid: str, b: dict, u=Depends(sup)):
     return {"ok": True}
 
 
+@app.post("/api/accounts/{uid}/delete")
+async def acc_delete(uid: str, b: dict, u=Depends(sup)):
+    """Permanently removes a DEACTIVATED company account and everything that belongs to it. The Super Administrator must type the account id to confirm."""
+    async with Tx():
+        x = DB["users"].get(uid)
+        if not x or x["role"] != "admin" or x["tenant"] != uid: raise HTTPException(404, "Not found")
+        if x["active"]: raise HTTPException(400, "Deactivate the account first")
+        if str(b.get("confirm", "")).strip().lower() != uid: raise HTTPException(400, "Type the account ID to confirm")
+        gone = [k for k, v in DB["users"].items() if v["tenant"] == uid]
+        for k in gone: del DB["users"][k]
+        for tok in [k for k, v in SESS.items() if v in gone]: del SESS[tok]
+        for k in ("company", "system", "counters", "doc_counters"): DB[k].pop(uid, None)
+        DB["products"] = {k: v for k, v in DB["products"].items() if v.get("tenant") != uid and not k.startswith(uid + ":")}
+        for k in ("sales", "purchases", "misc", "deleted", "documents", "blocks"): DB[k] = [r for r in DB[k] if r.get("tenant") != uid]
+        await save()
+    return {"deleted": uid, "users": len(gone)}
+
+
 @app.post("/api/accounts/{uid}/images")
 async def set_image_limit(uid: str, b: dict, u=Depends(sup)):
     v = b.get("limit")
